@@ -1,0 +1,83 @@
+---
+- name: Check if etcd package update is available on {{ target_node }}
+  vars:
+    pkg_sep: "{{ '=' if hostvars[target_node]['ansible_facts']['pkg_mgr'] in ['apt', 'apt_rpm', 'zypper'] else '-' }}"
+    pkg_name: "{{ 'etcd-tantor-all' + pkg_sep + etcd_package_version if (etcd_package_version | default('') | length > 0) else 'etcd-tantor-all' }}"
+  ansible.builtin.package:
+    name: "{{ pkg_name }}"
+    state: "{{ 'present' if (etcd_package_version | default('') | length > 0) else 'latest' }}"
+  check_mode: true
+  delegate_to: "{{ target_node }}"
+  register: etcd_pkg_check
+
+- name: Transfer etcd leadership before stopping {{ target_node }}
+  ansible.builtin.command: >
+    {{ etcd_bin_path }}
+    --endpoints=https://{{ hostvars[target_node]['ansible_facts']['default_ipv4']['address'] }}:{{ etcd_port_client }}
+    --cacert={{ etcd_conf_dir }}/ca.pem
+    --cert={{ etcd_conf_dir }}/{{ hostvars[target_node]['unified_hostname'] }}.pem
+    --key={{ etcd_conf_dir }}/{{ hostvars[target_node]['unified_hostname'] }}-key.pem
+    move-leader {{ etcd_new_leader_hex }}
+  environment:
+    ETCDCTL_API: "3"
+  delegate_to: "{{ target_node }}"
+  when:
+    - etcd_pkg_check.changed
+    - target_node in etcd_leaders
+    - etcd_new_leader_hex | default('') | length > 0
+  changed_when: true
+
+- name: Stop etcd-tantor service before upgrade on {{ target_node }}
+  ansible.builtin.systemd_service:
+    name: etcd-tantor
+    state: stopped
+  delegate_to: "{{ target_node }}"
+  when: etcd_pkg_check.changed
+
+- name: Upgrade etcd package on {{ target_node }}
+  vars:
+    pkg_sep: "{{ '=' if hostvars[target_node]['ansible_facts']['pkg_mgr'] in ['apt', 'apt_rpm', 'zypper'] else '-' }}"
+    pkg_name: "{{ 'etcd-tantor-all' + pkg_sep + etcd_package_version if (etcd_package_version | default('') | length > 0) else 'etcd-tantor-all' }}"
+  ansible.builtin.package:
+    name: "{{ pkg_name }}"
+    state: "{{ 'present' if (etcd_package_version | default('') | length > 0) else 'latest' }}"
+  delegate_to: "{{ target_node }}"
+  when: etcd_pkg_check.changed
+
+- name: Start etcd-tantor service after upgrade on {{ target_node }}
+  ansible.builtin.systemd_service:
+    name: etcd-tantor
+    daemon_reload: true
+    state: started
+    enabled: true
+  delegate_to: "{{ target_node }}"
+  when: etcd_pkg_check.changed
+
+- name: Wait for {{ target_node }} to rejoin cluster and become healthy
+  ansible.builtin.command: >
+    {{ etcd_bin_path }}
+    --endpoints=https://{{ hostvars[target_node]['ansible_facts']['default_ipv4']['address'] }}:{{ etcd_port_client }}
+    --cacert={{ etcd_conf_dir }}/ca.pem
+    --cert={{ etcd_conf_dir }}/{{ hostvars[target_node]['unified_hostname'] }}.pem
+    --key={{ etcd_conf_dir }}/{{ hostvars[target_node]['unified_hostname'] }}-key.pem
+    endpoint health
+  environment:
+    ETCDCTL_API: "3"
+  delegate_to: "{{ target_node }}"
+  register: etcd_node_health
+  until: etcd_node_health.rc == 0
+  retries: 15
+  delay: 4
+  changed_when: false
+
+- name: Check installed etcd version on {{ target_node }}
+  ansible.builtin.command: "{{ etcd_bin_path }} version"
+  environment:
+    ETCDCTL_API: "3"
+  delegate_to: "{{ target_node }}"
+  register: etcd_ver_out
+  changed_when: false
+
+- name: Show etcd version after upgrade on {{ target_node }}
+  ansible.builtin.debug:
+    msg: "{{ target_node }} -> {{ etcd_ver_out.stdout_lines }}"
