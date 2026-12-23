@@ -34,6 +34,15 @@
   delegate_to: "{{ target_node }}"
   when: etcd_pkg_check.changed
 
+- name: Backup etcd.conf before package upgrade on {{ target_node }}
+  ansible.builtin.copy:
+    src: /opt/tantor/etc/etcd/etcd.conf
+    dest: /opt/tantor/etc/etcd/etcd.conf.upgrade_bak
+    remote_src: true
+    mode: preserve
+  delegate_to: "{{ target_node }}"
+  when: etcd_pkg_check.changed
+
 - name: Upgrade etcd package on {{ target_node }}
   vars:
     pkg_sep: "{{ '=' if hostvars[target_node]['ansible_facts']['pkg_mgr'] in ['apt', 'apt_rpm', 'zypper'] else '-' }}"
@@ -44,11 +53,27 @@
   delegate_to: "{{ target_node }}"
   when: etcd_pkg_check.changed
 
-- name: Start etcd-tantor service after upgrade on {{ target_node }}
+- name: Restore etcd.conf after package upgrade on {{ target_node }}
+  ansible.builtin.copy:
+    src: /opt/tantor/etc/etcd/etcd.conf.upgrade_bak
+    dest: /opt/tantor/etc/etcd/etcd.conf
+    remote_src: true
+    mode: preserve
+  delegate_to: "{{ target_node }}"
+  when: etcd_pkg_check.changed
+
+- name: Remove temporary etcd.conf backup on {{ target_node }}
+  ansible.builtin.file:
+    path: /opt/tantor/etc/etcd/etcd.conf.upgrade_bak
+    state: absent
+  delegate_to: "{{ target_node }}"
+  when: etcd_pkg_check.changed
+
+- name: Restart etcd-tantor service after upgrade on {{ target_node }}
   ansible.builtin.systemd_service:
     name: etcd-tantor
     daemon_reload: true
-    state: started
+    state: restarted
     enabled: true
   delegate_to: "{{ target_node }}"
   when: etcd_pkg_check.changed
