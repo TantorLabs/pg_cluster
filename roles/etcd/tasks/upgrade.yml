@@ -1,0 +1,118 @@
+---
+- name: Verify etcd cluster health before upgrade
+  ansible.builtin.command: >
+    {{ etcd_bin_path }}
+    --endpoints=https://{{ hostvars[item]['ansible_facts']['default_ipv4']['address'] }}:{{ etcd_port_client }}
+    --cacert={{ etcd_conf_dir }}/ca.pem
+    --cert={{ etcd_conf_dir }}/{{ hostvars[item]['unified_hostname'] }}.pem
+    --key={{ etcd_conf_dir }}/{{ hostvars[item]['unified_hostname'] }}-key.pem
+    endpoint health
+  environment:
+    ETCDCTL_API: "3"
+  loop: "{{ groups['inv_etcd'] }}"
+  delegate_to: "{{ item }}"
+  changed_when: false
+
+- name: Ensure backup directory exists
+  ansible.builtin.file:
+    path: "{{ etcd_backup_dir }}"
+    state: directory
+    owner: "{{ etcd_user }}"
+    group: "{{ etcd_group }}"
+    mode: "0750"
+
+- name: Set snapshot file path
+  ansible.builtin.set_fact:
+    etcd_snapshot_file: "{{ etcd_backup_dir }}/etcd-snapshot-{{ ansible_date_time.iso8601_basic_short }}.db"
+
+- name: Create etcd snapshot before upgrade
+  ansible.builtin.command: >
+    {{ etcd_bin_path }}
+    --endpoints=https://{{ ansible_facts['default_ipv4']['address'] }}:{{ etcd_port_client }}
+    --cacert={{ etcd_conf_dir }}/ca.pem
+    --cert={{ etcd_conf_dir }}/{{ unified_hostname }}.pem
+    --key={{ etcd_conf_dir }}/{{ unified_hostname }}-key.pem
+    snapshot save {{ etcd_snapshot_file }}
+  environment:
+    ETCDCTL_API: "3"
+  changed_when: true
+
+- name: Verify snapshot integrity
+  ansible.builtin.shell: |
+    if [ -x /opt/tantor/usr/bin/etcdutl ]; then
+      /opt/tantor/usr/bin/etcdutl snapshot status {{ etcd_snapshot_file }} --write-out=table
+    else
+      ETCDCTL_API=3 {{ etcd_bin_path }} snapshot status {{ etcd_snapshot_file }} --write-out=table
+    fi
+  register: etcd_snapshot_verify
+  changed_when: false
+
+- name: Show snapshot verification status
+  ansible.builtin.debug:
+    var: etcd_snapshot_verify.stdout_lines
+
+- name: Query etcd endpoint status on all nodes to find current leader
+  ansible.builtin.command: >
+    {{ etcd_bin_path }}
+    --endpoints=https://{{ hostvars[item]['ansible_facts']['default_ipv4']['address'] }}:{{ etcd_port_client }}
+    --cacert={{ etcd_conf_dir }}/ca.pem
+    --cert={{ etcd_conf_dir }}/{{ hostvars[item]['unified_hostname'] }}.pem
+    --key={{ etcd_conf_dir }}/{{ hostvars[item]['unified_hostname'] }}-key.pem
+    endpoint status --write-out=json
+  environment:
+    ETCDCTL_API: "3"
+  loop: "{{ groups['inv_etcd'] }}"
+  delegate_to: "{{ item }}"
+  register: etcd_status_probe
+  changed_when: false
+
+- name: Build upgrade queue and capture target follower HEX ID for move-leader
+  ansible.builtin.set_fact:
+    etcd_followers: >-
+      {%- set list_f = [] -%}
+      {%- for res in etcd_status_probe.results -%}
+        {%- set st = (res.stdout | from_json)[0].Status -%}
+        {%- if st.header.member_id != st.leader -%}
+          {%- set _ = list_f.append(res.item) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ list_f }}
+    etcd_leaders: >-
+      {%- set list_l = [] -%}
+      {%- for res in etcd_status_probe.results -%}
+        {%- set st = (res.stdout | from_json)[0].Status -%}
+        {%- if st.header.member_id == st.leader -%}
+          {%- set _ = list_l.append(res.item) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ list_l }}
+    etcd_new_leader_hex: >-
+      {%- set hex_ids = [] -%}
+      {%- for res in etcd_status_probe.results -%}
+        {%- set st = (res.stdout | from_json)[0].Status -%}
+        {%- if st.header.member_id != st.leader -%}
+          {%- set _ = hex_ids.append('%x' % (st.header.member_id | int)) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ hex_ids | first | default('') }}
+
+- name: Set final upgrade order
+  ansible.builtin.set_fact:
+    etcd_upgrade_order: "{{ etcd_followers + etcd_leaders }}"
+
+- name: Display planned upgrade order
+  ansible.builtin.debug:
+    msg:
+      - "Followers (upgrade first): {{ etcd_followers }}"
+      - "Leader (upgrade last): {{ etcd_leaders }}"
+      - "Target new leader HEX ID: {{ etcd_new_leader_hex | default('none') }}"
+      - "Execution order: {{ etcd_upgrade_order }}"
+
+- name: Rolling upgrade etcd on each node sequentially
+  ansible.builtin.include_tasks:
+    file: upgrade_node.yml
+    apply:
+      tags: ['upgrade_etcd', 'never']
+  loop: "{{ etcd_upgrade_order }}"
+  loop_control:
+    loop_var: target_node
