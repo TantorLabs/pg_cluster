@@ -1,5 +1,6 @@
 ---
 - name: Ensure unified hostname is available (fallback if not set by prepare_nodes)
+  tags: [etcd, upgrade_etcd]
   block:
     - name: Check if unified_hostname is already set
       ansible.builtin.debug:
@@ -33,78 +34,90 @@
       ansible.builtin.debug:
         msg: "Final unified_hostname: {{ unified_hostname }}"
 
-- name: Collect facts for etcd
-  ansible.builtin.set_fact:
-    cacheable: true
-    etcd_listen_public: >-
-      {{ "0.0.0.0" if etcd_iface_public == "all" else
-        (ansible_facts.default_ipv4.address if etcd_iface_public == "default"
-        else hostvars[inventory_hostname]['ansible_facts'][etcd_iface_public]["ipv4"]["address"]) }}
+- name: Etcd installation and configuration
+  when: "'upgrade_etcd' not in ansible_run_tags"
+  tags: [etcd]
+  block:
+    - name: Collect facts for etcd
+      ansible.builtin.set_fact:
+        cacheable: true
+        etcd_listen_public: >-
+          {{ "0.0.0.0" if etcd_iface_public == "all" else
+            (ansible_facts.default_ipv4.address if etcd_iface_public == "default"
+            else hostvars[inventory_hostname]['ansible_facts'][etcd_iface_public]["ipv4"]["address"]) }}
 
-    etcd_listen_cluster: >-
-      {{ "0.0.0.0" if etcd_iface_cluster == "all" else
-        (ansible_facts.default_ipv4.address if etcd_iface_cluster == "default"
-         else hostvars[inventory_hostname]['ansible_facts'][etcd_iface_cluster]["ipv4"]["address"]) }}
+        etcd_listen_cluster: >-
+          {{ "0.0.0.0" if etcd_iface_cluster == "all" else
+            (ansible_facts.default_ipv4.address if etcd_iface_cluster == "default"
+             else hostvars[inventory_hostname]['ansible_facts'][etcd_iface_cluster]["ipv4"]["address"]) }}
 
-    etcd_address_public: >-
-      {{ unified_hostname if not etcd_use_ips | bool else
-        (ansible_facts.default_ipv4.address if etcd_iface_public is in [ "all", "default" ]
-         else hostvars[inventory_hostname]['ansible_facts'][etcd_iface_public]["ipv4"]["address"]) }}
+        etcd_address_public: >-
+          {{ unified_hostname if not etcd_use_ips | bool else
+            (ansible_facts.default_ipv4.address if etcd_iface_public is in [ "all", "default" ]
+             else hostvars[inventory_hostname]['ansible_facts'][etcd_iface_public]["ipv4"]["address"]) }}
 
-    etcd_address_cluster: >-
-      {{ unified_hostname if not etcd_use_ips | bool else
-        (ansible_facts.default_ipv4.address if etcd_iface_cluster is in [ "all", "default" ]
-         else hostvars[inventory_hostname]['ansible_facts'][etcd_iface_cluster]["ipv4"]["address"]) }}
+        etcd_address_cluster: >-
+          {{ unified_hostname if not etcd_use_ips | bool else
+            (ansible_facts.default_ipv4.address if etcd_iface_cluster is in [ "all", "default" ]
+             else hostvars[inventory_hostname]['ansible_facts'][etcd_iface_cluster]["ipv4"]["address"]) }}
 
-- name: Install etcd package
-  ansible.builtin.package:
-    name: >-
-      {{
-        'etcd-tantor-all' +
-        ('=' + etcd_package_version if ansible_facts.pkg_mgr == 'zypper' else '-' + etcd_package_version)
-        if etcd_package_version | length > 0
-        else 'etcd-tantor-all'
-      }}
-    state: present
+    - name: Install etcd package
+      ansible.builtin.package:
+        name: >-
+          {{
+            'etcd-tantor-all' +
+            ('=' + etcd_package_version if ansible_facts.pkg_mgr in ['apt', 'zypper'] else '-' + etcd_package_version)
+            if etcd_package_version | default('') | length > 0
+            else 'etcd-tantor-all'
+          }}
+        state: present
 
-- name: Create etcd directories
-  ansible.builtin.file:
-    state: directory
-    path: '{{ etcd_cluster_pki_dir }}'
-    owner: '{{ etcd_user }}'
-    group: '{{ etcd_group }}'
-    mode: "0755"
+    - name: Create etcd directories
+      ansible.builtin.file:
+        state: directory
+        path: '{{ etcd_cluster_pki_dir }}'
+        owner: '{{ etcd_user }}'
+        group: '{{ etcd_group }}'
+        mode: "0755"
 
-- name: Discover etcd cluster state
-  ansible.builtin.include_tasks: cluster_discovery.yml
+    - name: Discover etcd cluster state
+      ansible.builtin.include_tasks: cluster_discovery.yml
 
-- name: Manage cluster membership
-  ansible.builtin.include_tasks: cluster_manage.yml
-  when: etcd_cluster_exists | default(false)
+    - name: Manage cluster membership
+      ansible.builtin.include_tasks: cluster_manage.yml
+      when: etcd_cluster_exists | default(false)
 
-- name: Set up PKI for etcd
-  ansible.builtin.include_tasks: pki.yml
-  when: etcd_secure | bool
+    - name: Set up PKI for etcd
+      ansible.builtin.include_tasks: pki.yml
+      when: etcd_secure | bool
 
-- name: Set etcd configuration parameters
-  ansible.builtin.set_fact:
-    etcd_initial_cluster_state: >-
-      {%- if (etcd_cluster_exists | default(false)) and unified_hostname not in (etcd_member_names | default([])) -%}
-      existing{%- else -%}new{%- endif -%}
-    etcd_use_initial_token: >-
-      {%- if (etcd_cluster_exists | default(false)) and unified_hostname not in (etcd_member_names | default([])) -%}
-      false{%- else -%}true{%- endif -%}
+    - name: Set etcd configuration parameters
+      ansible.builtin.set_fact:
+        etcd_initial_cluster_state: >-
+          {%- if (etcd_cluster_exists | default(false)) and unified_hostname not in (etcd_member_names | default([])) -%}
+          existing{%- else -%}new{%- endif -%}
+        etcd_use_initial_token: >-
+          {%- if (etcd_cluster_exists | default(false)) and unified_hostname not in (etcd_member_names | default([])) -%}
+          false{%- else -%}true{%- endif -%}
 
-- name: Copy etcd configuration
-  ansible.builtin.template:
-    src: etcd.conf.j2
-    dest: /opt/tantor/etc/etcd/etcd.conf
-    mode: "0644"
-  notify: Restart etcd-tantor.service
+    - name: Copy etcd configuration
+      ansible.builtin.template:
+        src: etcd.conf.j2
+        dest: /opt/tantor/etc/etcd/etcd.conf
+        mode: "0644"
+      notify: Restart etcd-tantor.service
 
-- name: Configure etcd service
-  ansible.builtin.template:
-    src: etcd-tantor.service.j2
-    dest: /etc/systemd/system/etcd-tantor.service
-    mode: "0644"
-  notify: Restart etcd-tantor.service
+    - name: Configure etcd service
+      ansible.builtin.template:
+        src: etcd-tantor.service.j2
+        dest: /etc/systemd/system/etcd-tantor.service
+        mode: "0644"
+      notify: Restart etcd-tantor.service
+
+- name: Upgrade etcd cluster sequentially
+  ansible.builtin.include_tasks:
+    file: upgrade.yml
+    apply:
+      tags: ['upgrade_etcd', 'never']
+  tags: ['upgrade_etcd', 'never']
+  run_once: true
