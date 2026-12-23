@@ -23,7 +23,7 @@
 
 - name: Set snapshot file path
   ansible.builtin.set_fact:
-    etcd_snapshot_file: "{{ etcd_backup_dir }}/etcd-snapshot-{{ ansible_date_time.iso8601_basic_short }}.db"
+    etcd_snapshot_file: "{{ etcd_backup_dir }}/etcd-snapshot-{{ ansible_facts['date_time']['iso8601_basic_short'] }}.db"
 
 - name: Create etcd snapshot before upgrade
   ansible.builtin.command: >
