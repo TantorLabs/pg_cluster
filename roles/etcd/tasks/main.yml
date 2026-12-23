@@ -4,7 +4,7 @@
   block:
     - name: Check if unified_hostname is already set
       ansible.builtin.debug:
-        var: unified_hostname
+        msg: "unified_hostname is {{ unified_hostname | default('undefined') }}"
       failed_when: false
 
     - name: Set unified hostname fallback based on inventory format
