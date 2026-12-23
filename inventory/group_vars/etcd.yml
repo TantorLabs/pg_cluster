@@ -1,5 +1,6 @@
 ---
 etcd_package_version: ""
+etcd_backup_dir: /opt/tantor/backup_etcd
 
 etcd_auto_compaction_mode: periodic
 etcd_auto_compaction_retention: 1h
